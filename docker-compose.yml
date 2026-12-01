@@ -1,0 +1,14 @@
+services:
+  regrind-api:
+    build: .
+    container_name: regrind-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/srv/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/calibration')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
