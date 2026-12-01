@@ -56,6 +56,26 @@ s_upper =       M − S0 − max(cA·bA + cB·bB)
   更正试片，但**同单结果永远基于同一份已入账读数**；`GET /orders/{id}`
   取回的就是建单时的快照。
 
+### 备片封盒
+
+装配员从一盒返磨滤镜里任取两片（最多 12 个候选片号）装进双通道相机。
+
+- 输入：**已存核算单号**（`order_id`）、候选片号（最多 12 个）、厚差上限
+  `max_thickness_delta`（整数 μm，≥ 0）。
+- 候选只取该单**原单判为 `ACCEPTABLE` 且尚未装盒**的片；`NEXT_CUT`/`PAUSE`
+  片不参与（空结果里会列出 `not_acceptable_piece_nos`）。
+- 逐组偏差核算：用该单**落库时保存的可行偏差对**，对每组 `(bA,bB)` 分别算
+  盒内各片剩余厚度 `H − (S0 + nA·bA + nB·bB)`；**每一组偏差下**盒内最厚与
+  最薄的差都须 `≤ 上限`，等价于两两最大厚差在所有偏差上的最大值 ≤ 上限。
+- 在上述片里选**片数最多**的一组（同片数取候选里靠前的一组）；每盒**至少
+  两片**。凑不成返回空结果（`box_id: null`，HTTP 200），不占任何片。
+- 整盒入账返回盒号与片号（HTTP 201）。`box_pieces` 对
+  `(order_id, piece_no)` 建唯一约束：**同一单的同一片只能入盒一次**。
+- 落库时在 `BEGIN IMMEDIATE` 事务内复核片号仍未占用、按当时仍可用的片重选；
+  写入失败/竞态整体回滚，不占片。
+- 并发按单隔离：同一单的请求按先到先得串行并重选，**一张单在核对厚差时，
+  其他单的封盒照常办完**。
+
 ## 启动
 
 ### Docker Compose（要求方式）
@@ -105,6 +125,23 @@ python3 -m venv .venv
 补充演示：把片的 `min_final_thickness` 改成 500（总去料上限 1500 < 划痕
 1700）→ `PAUSE`；一单放三片可同时看到 `NEXT_CUT / ACCEPTABLE / PAUSE`。
 
+## 在 /docs 演示「备片封盒」
+
+也可直接 `bash scripts/demo_box.sh`：
+
+1. 登记试片 1、2（与上面的宽区间版本相同），`POST /orders` 下三片：
+   `1`、`2` 可验收但已走刀不同（10A/5B 与 5A/10B），`3` 为下一刀。
+2. `POST /boxes`
+   `{"order_id":<单号>,"piece_nos":[1,2,3],"max_thickness_delta":60}`
+   宽校准（26 个偏差对）下 1/2 的剩余厚度差值达 70 μm，超过 60，3 号又
+   非可验收 → **空结果**（200，`box_id: null`），片未入盒。
+3. `PUT /coupons/2` 把试片 2 收窄为 `[1575,1585]`（可行偏差缩到 6 对），
+   重新 `POST /orders` 同样三片。
+4. 再 `POST /boxes` 上限 60 → **整盒入账**（201）：盒号 + 片号
+   `[1,2]`，`box_spread = 45`（≤ 60）。
+5. 同单再封 → 1/2 已入盒、3 非可验收，剩不下两片 → 空结果，不重复占片。
+6. 用旧单号再封 → 仍按宽校准快照判定，不成盒，证明结果不随试片更正变化。
+
 ## API 一览
 
 | 方法 | 路径 | 说明 |
@@ -116,26 +153,41 @@ python3 -m venv .venv
 | GET | `/calibration` | 当前可行偏差对数量与包围盒 |
 | POST | `/orders` | 一单核算多片，返回验收/设定范围/暂停 |
 | GET | `/orders/{id}` | 取单（含建单时试片快照与结果） |
+| POST | `/boxes` | 按已存核算单封盒：成功 201，凑不成 200 + 空结果 |
+| GET | `/boxes/{id}` | 取盒（盒号、单号、厚差上限、片号） |
 
 入参校验（Pydantic）：刀数非负且至少一头有刀；设定总量 ≥ 101×刀数；
-实测区间下界 ≤ 上界；划痕深度、成品下限不超过初厚；单内片号唯一。
+实测区间下界 ≤ 上界；划痕深度、成品下限不超过初厚；单内片号唯一；
+封盒候选片号 1~12 个且不重复、厚差上限 ≥ 0。
 
 ## 目录
 
 ```
-app/domain.py    纯计算：偏差穷举、试片成立性、单片核算（无 IO，可独立测试）
-app/database.py  SQLite：coupons / orders / order_pieces，写入串行锁
+app/domain.py    纯计算：偏差穷举、试片成立性、单片核算、封盒选片（无 IO）
+app/database.py  SQLite：coupons / orders / order_pieces / boxes / box_pieces
+app/boxing.py    封盒编排：原单快照选片、落库复核、按单锁
 app/schemas.py   请求模型与整数校验
 app/main.py      路由与快照逻辑
-tests/           18 个 pytest 用例（含独立穷举对拍）
-scripts/demo.sh  /docs 同源 curl 演示
+tests/           36 个 pytest 用例（含独立穷举对拍）
+scripts/demo.sh  /docs 同源 curl 演示（核算）
+scripts/demo_box.sh  /docs 同源 curl 演示（封盒）
+scripts/http_concurrency_check.py  真实 HTTP 并发封盒压测
 ```
 
 ## 自测结果
 
 ```
 $ .venv/bin/python -m pytest -q
-18 passed, 1 warning in 3.84s
+36 passed, 1 warning in 9.11s
+
+$ BASE=http://127.0.0.1:8012 .venv/bin/python -I scripts/http_concurrency_check.py
+1) 同单 8 并发： 2 盒成功， 6 空结果；片号 [1, 3, 5, 7, 2, 4, 6, 8]
+   盒 2 片 [1, 3, 5, 7] 独立穷举厚差 0（6 组偏差）
+   盒 3 片 [2, 4, 6, 8] 独立穷举厚差 0（6 组偏差）
+2) 不同单并发： {'b': (201, [1, 2, 3]), 'a': (201, [1, 2, 3])}
+3) 窄校准两片：box_spread=45，独立穷举 45（6 组偏差）
+   上限 44： 200 None NO_FEASIBLE_BOX
+全部 HTTP 并发/厚差核对通过
 ```
 
 覆盖：
@@ -146,12 +198,27 @@ $ .venv/bin/python -m pytest -q
 - API：登记 409 退回且原记录保留、更正回滚、更正前后范围 [107,207]→[101,213]、
   一单三片共用校准、旧单快照不随后续更正变化、无试片用全偏差域、422 入参校验、
   /docs 重定向。
-- 另用真实 uvicorn 进程跑通 scripts/demo.sh 全部步骤，`/docs` 返回 200。
+- 封盒领域层：剩余厚度区间与逐偏差对穷举一致；盒内厚差与逐偏差对穷举一致
+  （含方向性差值）；选片为片数最多且逐组偏差都达标；同片数按候选顺序取；
+  少于两片返回空。
+- 封盒 API：只取可验收且未入盒的片；厚差超限/片数不足/未知片号/重复片号；
+  成功 201、凑不成 200 + 空结果；失败不占片；同一单同一片只能入一盒（DB 唯一
+  约束 + 落库复核）；原单快照决定厚差；整单 PAUSE 仍可封其中可验收片。
+- 并发：同一单 8 并发 → 不重复占片；两单并发各自成功；一单核对厚差时另一单
+  照常办完（注入慢核对钩子验证）。
+- 另用真实 uvicorn 进程跑通 `scripts/demo.sh`、`scripts/demo_box.sh` 与
+  `scripts/http_concurrency_check.py`，`/docs` 返回 200。
 
 ## 余项 / 未做
 
-- 本机环境无 Docker daemon，Dockerfile / compose 已写好但未在本机实际构建
-  （镜像基于 `python:3.11-slim`，命令与本地验证一致）。
+- 本机环境无 Docker daemon（无 `docker` 命令），Dockerfile / compose 已写好
+  但未在本机实际构建；用本地 `uvicorn` 完整验证（镜像基于 `python:3.11-slim`，
+  命令与本地一致）。首次在 Docker 启动时请执行
+  `docker compose up --build` 并打开 `http://localhost:8000/docs` 按上面的
+  封盒演示操作一次。
+- 选片按「片数最多、同片数取候选靠前」做子集枚举（最多 12 个候选，最坏
+  2^12 子集 × 两两差值），当前宽校准 12 片约 1.8 s（4 万偏差对）；若放宽
+  候选规模需换成区间排序/DP。
 - 未做鉴权、分页与多批次隔离（表中预留 `batch_id`，当前接口固定 `default` 批）。
-- 偏差穷举为 4 万级整数运算，单次校准毫秒级；若后续偏差域扩大需改线性规划/
-  增量维护。
+- 封盒与核算的台账目前无撤销接口（已入盒片不可再封，但也不支持作废重开）。
+

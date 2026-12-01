@@ -68,3 +68,23 @@ class OrderIn(BaseModel):
         if len(set(nos)) != len(nos):
             raise ValueError("单内 piece_no 不能重复")
         return self
+
+
+class BoxIn(BaseModel):
+    order_id: int = Field(ge=1, description="已存核算单号")
+    piece_nos: list[int] = Field(
+        min_length=1,
+        max_length=12,
+        description="候选片号（最多 12 个，须为该单内片号）",
+    )
+    max_thickness_delta: int = Field(
+        ge=0, description="允许的盒内最厚-最薄差上限（整数 μm）"
+    )
+
+    @model_validator(mode="after")
+    def _check_unique(self):
+        if len(set(self.piece_nos)) != len(self.piece_nos):
+            raise ValueError("候选片号不能重复")
+        if any(no < 1 for no in self.piece_nos):
+            raise ValueError("片号须为正整数")
+        return self

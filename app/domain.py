@@ -126,3 +126,81 @@ def evaluate_piece(piece: dict, feasible: list[tuple[int, int]]) -> dict:
         "removal_cap": m,
         "next_head": head,
     }
+
+
+# ---------------------------------------------------------------- 封盒选片
+
+def remaining_thickness_range(
+    piece: dict, feasible: list[tuple[int, int]]
+) -> tuple[int, int]:
+    """按每组可行偏差分别算剩余厚度 H - R0，返回 (最薄, 最厚)。"""
+    r0_min, r0_max = _extrema(
+        feasible, piece["cuts_a_done"], piece["cuts_b_done"], piece["setting_total_used"]
+    )
+    return piece["initial_thickness"] - r0_max, piece["initial_thickness"] - r0_min
+
+
+def _max_thickness_gap(
+    a: dict, b: dict, feasible: list[tuple[int, int]]
+) -> int:
+    """在所有可行偏差上，a 比 b 厚最多能多出多少（整数 μm）。"""
+    const = (
+        a["initial_thickness"] - a["setting_total_used"]
+        - b["initial_thickness"] + b["setting_total_used"]
+    )
+    cA = a["cuts_a_done"] - b["cuts_a_done"]
+    cB = a["cuts_b_done"] - b["cuts_b_done"]
+    # a-b = const - cA*bA - cB*bB，取其在可行偏差上的最大值
+    _, hi = _extrema(feasible, -cA, -cB, const)
+    return hi
+
+
+def box_spread(pieces: list[dict], feasible: list[tuple[int, int]]) -> int:
+    """整盒在全部可行偏差上的最大厚差（最厚片 - 最薄片，取最大）。"""
+    gap = [
+        _max_thickness_gap(a, b, feasible)
+        for a in pieces
+        for b in pieces
+    ]
+    return max(gap) if gap else 0
+
+
+def box_fits(
+    pieces: list[dict], feasible: list[tuple[int, int]], max_thickness_delta: int
+) -> bool:
+    """每组可行偏差下盒内最厚-最薄差都不超过上限。"""
+    return box_spread(pieces, feasible) <= max_thickness_delta
+
+
+def heftiest_box_set(
+    candidates: list[dict],
+    feasible: list[tuple[int, int]],
+    max_thickness_delta: int,
+    min_pieces: int = 2,
+) -> list[dict] | None:
+    """从候选片里选一盒：每组可行偏差下，盒内最厚与最薄之差都不超过上限。
+
+    候选人须已由调用方筛为「原单可验收且未装盒」。返回片数最多的一组
+    （同片数取候选输入中靠前的一组）；凑不成至少 min_pieces 片则返回 None。
+
+    每组偏差下盒内极差 = max_{i,j}(T_i - T_j)，故整盒在所有偏差上的最大
+    极差 = max_{i,j} max_{偏差}(T_i - T_j)，可先算好两两方向的最大厚度差
+    再查子集，无需逐组偏差枚举子集。
+    """
+    from itertools import combinations
+
+    n = len(candidates)
+    if not feasible or n < min_pieces:
+        return None
+
+    # gap[i][j] = 在所有可行偏差下 T_j - T_i 的最大值（j 比 i 最多厚多少）。
+    # 盒内两两差值都 ≤ 上限 <=> 每组偏差下最厚-最薄差 ≤ 上限。
+    gap = [[_max_thickness_gap(candidates[j], candidates[i], feasible) for j in range(n)]
+           for i in range(n)]
+
+    for size in range(n, min_pieces - 1, -1):
+        for idxs in combinations(range(n), size):  # 按候选顺序字典序，靠前者优先
+            spread = max(gap[i][j] for i in idxs for j in idxs)
+            if spread <= max_thickness_delta:
+                return [candidates[i] for i in idxs]
+    return None
